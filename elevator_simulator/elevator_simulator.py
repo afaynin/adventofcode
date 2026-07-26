@@ -114,16 +114,27 @@ class Elevator:
     busy_time: float = 0.0
 
 
-class Simulation:
-    def __init__(self, num_floors, num_elevators, duration, arrival_rate,
-                 capacity, floor_travel_time, door_time, seed=None, verbose=False):
+class ElevatorBusyError(Exception):
+    """Raised when a reposition is requested for an elevator that isn't idle."""
+
+
+class ElevatorController:
+    """Shared building/elevator state and LOOK-style dispatch logic.
+
+    Holds the event queue, floor queues, and elevators, and knows how to
+    route hall calls, sweep floors, and board/alight passengers. It does
+    NOT know how time advances - that's up to a subclass: `Simulation` below
+    resolves everything instantly in one batch, while `live_server.LiveBuilding`
+    paces the same event queue against the wall clock instead.
+    """
+
+    def __init__(self, num_floors, num_elevators, capacity, floor_travel_time,
+                 door_time, verbose=False):
         if num_floors < 2:
             raise ValueError("a building needs at least 2 floors to simulate an elevator")
         self.min_floor = LOBBY_FLOOR
         self.max_floor = num_floors
-        self.duration = duration
         self.verbose = verbose
-        self.rng = random.Random(seed)
         self.now = 0.0
         self.events = []
         self._seq = itertools.count()
@@ -132,7 +143,6 @@ class Simulation:
             Elevator(i, floor_travel_time, door_time, capacity)
             for i in range(num_elevators)
         ]
-        self.people = generate_people(self.rng, duration, arrival_rate, num_floors)
         self.completed = []
 
     def schedule(self, time, kind, data):
@@ -142,19 +152,30 @@ class Simulation:
         if self.verbose:
             print(f"[t={self.now:7.2f}] {msg}")
 
-    def run(self):
-        for person in self.people:
-            self.schedule(person.arrival_time, 'arrival', person)
-        while self.events:
-            time, _, kind, data = heapq.heappop(self.events)
-            self.now = time
-            if kind == 'arrival':
-                self._handle_arrival(data)
-            elif kind == 'elevator_arrive':
-                self._handle_elevator_arrive(data)
-            elif kind == 'elevator_depart':
-                self._handle_elevator_depart(data)
-        return self._summary()
+    def is_idle(self, elevator):
+        return (not elevator.moving and elevator.direction == 0
+                and not elevator.passengers and not elevator.car_calls
+                and not elevator.up_calls and not elevator.down_calls)
+
+    def request_reposition(self, elevator_id, floor):
+        """Send an idle elevator to `floor` with no passengers involved.
+
+        Only legal while the elevator is idle (this is "down time" repositioning,
+        e.g. pre-staging a car for expected demand) - an elevator already
+        serving calls can't be redirected out from under its passengers.
+        """
+        try:
+            elevator = self.elevators[elevator_id]
+        except IndexError:
+            raise ValueError(f"no elevator with id {elevator_id}")
+        if not (self.min_floor <= floor <= self.max_floor):
+            raise ValueError(f"floor {floor} is outside [{self.min_floor}, {self.max_floor}]")
+        if not self.is_idle(elevator):
+            raise ElevatorBusyError(f"elevator {elevator_id} is busy; can only reposition while idle")
+        if floor != elevator.current_floor:
+            elevator.car_calls.add(floor)
+            self._decide_next_move(elevator)
+        return elevator
 
     # -- event handlers --------------------------------------------------
     def _handle_arrival(self, person):
@@ -307,6 +328,32 @@ class Simulation:
             elevator.down_calls.discard(f)
 
         self.schedule(self.now + elevator.door_time, 'elevator_depart', elevator)
+
+
+class Simulation(ElevatorController):
+    """Batch mode: pre-generates every trip and resolves the whole run instantly."""
+
+    def __init__(self, num_floors, num_elevators, duration, arrival_rate,
+                 capacity, floor_travel_time, door_time, seed=None, verbose=False):
+        super().__init__(num_floors, num_elevators, capacity, floor_travel_time,
+                          door_time, verbose)
+        self.duration = duration
+        self.rng = random.Random(seed)
+        self.people = generate_people(self.rng, duration, arrival_rate, num_floors)
+
+    def run(self):
+        for person in self.people:
+            self.schedule(person.arrival_time, 'arrival', person)
+        while self.events:
+            time, _, kind, data = heapq.heappop(self.events)
+            self.now = time
+            if kind == 'arrival':
+                self._handle_arrival(data)
+            elif kind == 'elevator_arrive':
+                self._handle_elevator_arrive(data)
+            elif kind == 'elevator_depart':
+                self._handle_elevator_depart(data)
+        return self._summary()
 
     # -- reporting -----------------------------------------------------------
     def _summary(self):
